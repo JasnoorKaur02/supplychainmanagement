@@ -1,0 +1,8 @@
+{
+  "name": "Supply Chain RL Dashboard",
+  "description": "A professional SaaS-style dashboard for a reinforcement learning supply chain management environment, featuring real-time disruptions monitoring, live stock charts, and an interactive NLP action terminal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
