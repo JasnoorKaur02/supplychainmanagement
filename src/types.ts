@@ -5,7 +5,7 @@
 export interface ActiveDisruption {
   id: string;
   name: string;
-  severity: 'CRITICAL' | 'MEDIUM' | 'LOW';
+  severity: 'critical' | 'high' | 'medium' | 'low';
   affected_suppliers: string[];
   affected_components: string[];
   days_remaining: number;
@@ -36,15 +36,15 @@ export interface Warehouse {
   };
 }
 
-export type FactoryStatus = 'RUNNING' | 'STARVED' | 'PAUSED';
+export type FactoryStatus = 'running' | 'starved' | 'paused';
 
 export interface Factory {
   id: string;
   name: string;
   location: string;
-  served_by: string[];
+  served_by: string;
   production_rate: number;
-  recipe: string;
+  recipe: Record<string, number>;
   status: FactoryStatus;
   units_produced_today: number;
   total_units_produced: number;
@@ -58,8 +58,8 @@ export interface CustomerOrder {
   units_fulfilled: number;
   due_day: number;
   late_penalty_per_day: number;
-  priority: 'HIGH' | 'MEDIUM' | 'LOW';
-  status: 'ON TRACK' | 'AT RISK' | 'LATE';
+  priority: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  status: 'pending' | 'fulfilled' | 'late';
   days_late: number;
 }
 

@@ -1,262 +1,155 @@
-import React, { useState, useEffect } from 'react';
-import axios from 'axios';
+import React, { useState } from 'react';
 import { Observation, HistoryItem, ToastMessage } from './types';
-import { getInitialSimulationState, stepSimulation } from './utils/simulation';
 import { TaskSelection } from './components/TaskSelection';
 import { MainDashboard } from './components/MainDashboard';
 import { ResultsScreen } from './components/ResultsScreen';
 import { NotificationToast } from './components/NotificationToast';
 
-const API_BASE_URL = 'http://localhost:7860';
+const ENV_URL = 'https://jasnoor02-supply-chain-disruption-env.hf.space';
+
+// Backend returns score_so_far as 0–1; all UI components expect 0–100.
+const normalizeObservation = (obs: Observation): Observation => ({
+  ...obs,
+  score_so_far: obs.score_so_far <= 1.0
+    ? Math.round(obs.score_so_far * 1000) / 10   // e.g. 0.6435 → 64.4
+    : obs.score_so_far,
+});
 
 export default function App() {
-  // Navigation Screens: 'task_selection' | 'dashboard' | 'results'
   const [screen, setScreen] = useState<'task_selection' | 'dashboard' | 'results'>('task_selection');
-  
-  // App States
-  const [taskId, setTaskId] = useState<string | null>(null);
-  const [seed, setSeed] = useState<number>(42);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [observation, setObservation] = useState<Observation | null>(null);
   const [isPending, setIsPending] = useState<boolean>(false);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [apiConnected, setApiConnected] = useState<boolean>(false);
 
-  // Toast notifier helpers
   const addToast = (text: string, type: ToastMessage['type'] = 'info') => {
     const id = Date.now().toString() + Math.random().toString(36).substr(2, 5);
     setToasts((prev) => [...prev, { id, text, type }]);
-    
-    // Automatically close toast after 4.5s
-    setTimeout(() => {
-      removeToast(id);
-    }, 4500);
+    setTimeout(() => removeToast(id), 4500);
   };
 
   const removeToast = (id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   };
 
-  // On startup: Perform lightweight check to see if local FastAPI is responsive
-  useEffect(() => {
-    const probeAPI = async () => {
-      try {
-        // Since there is no explicit health endpoint, probe reset with a dummy model or do a simple low cost check
-        // Or simple GET request. We can try resetting a mock task or just pinging the base url
-        await axios.get(`${API_BASE_URL}/state?session_id=probe_session_health_check`, { timeout: 1500 });
-        setApiConnected(true);
-      } catch (err) {
-        // If it got any response other than connection failure/network error, we are live
-        if (axios.isAxiosError(err) && err.response) {
-          // Received feedback, server is running
-          setApiConnected(true);
-        } else {
-          setApiConnected(false);
-          addToast('FastAPI server running at port 7860 is offline. Transitioned to high-fidelity Offline Sandbox.', 'info');
-        }
-      }
-    };
-    probeAPI();
-  }, []);
-
-  // 3-Seconds Auto-Refresh Policy
-  useEffect(() => {
-    if (screen !== 'dashboard' || !sessionId || !apiConnected) return;
-
-    const interval = setInterval(async () => {
-      try {
-        // GET /state → ?session_id=xxx
-        const res = await axios.get(`${API_BASE_URL}/state?session_id=${sessionId}`);
-        
-        if (res.data) {
-          // Merge API metric results with local observation
-          setObservation(prev => {
-            if (!prev) return null;
-            return {
-              ...prev,
-              day: res.data.day ?? prev.day,
-              budget_remaining: res.data.budget_remaining ?? prev.budget_remaining,
-              total_penalties_so_far: res.data.total_penalties ?? prev.total_penalties_so_far,
-              done: res.data.done ?? prev.done,
-              // Map cumulative reward or scores if provided
-              score_so_far: res.data.cumulative_reward !== undefined 
-                ? Math.min(100, Math.max(5, res.data.cumulative_reward)) 
-                : prev.score_so_far
-            };
-          });
-
-          if (res.data.done && !observation?.done) {
-            addToast('Episode finalization triggered via server refresh!', 'warning');
-            clearInterval(interval);
-          }
-        }
-      } catch (err) {
-        console.warn('Silent API state auto-poll completed with connection error. Retrying next cycle.', err);
-      }
-    }, 3000);
-
-    return () => clearInterval(interval);
-  }, [screen, sessionId, apiConnected, observation?.done]);
-
-  // Command Refresh query manually
   const triggerManualRefresh = async () => {
     if (!sessionId) return;
     setIsPending(true);
     try {
-      if (apiConnected) {
-        const res = await axios.get(`${API_BASE_URL}/state?session_id=${sessionId}`);
-        if (res.data) {
-          setObservation(prev => {
-            if (!prev) return null;
-            return {
-              ...prev,
-              day: res.data.day ?? prev.day,
-              budget_remaining: res.data.budget_remaining ?? prev.budget_remaining,
-              total_penalties_so_far: res.data.total_penalties ?? prev.total_penalties_so_far,
-              done: res.data.done ?? prev.done,
-              score_so_far: res.data.cumulative_reward !== undefined 
-                ? Math.min(100, Math.max(5, res.data.cumulative_reward)) 
-                : prev.score_so_far
-            };
-          });
-          addToast('Operational state refreshed successfully from FastAPI.', 'success');
-        }
+      const res = await fetch(`${ENV_URL}/state?session_id=${sessionId}`);
+      if (!res.ok) throw new Error(`Status ${res.status}`);
+      const data = await res.json();
+      if (data.observation) {
+        setObservation(normalizeObservation(data.observation));
       } else {
-        // Simulated Tick
-        addToast('Query telemetry executed. Local simulation variables updated.', 'info');
+        setObservation(prev => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            day: data.day ?? prev.day,
+            budget_remaining: data.budget_remaining ?? prev.budget_remaining,
+            total_penalties_so_far: data.total_penalties ?? prev.total_penalties_so_far,
+            done: data.done ?? prev.done,
+            score_so_far: data.cumulative_reward !== undefined
+              ? Math.min(100, Math.max(5, data.cumulative_reward))
+              : prev.score_so_far
+          };
+        });
       }
+      addToast('State refreshed from environment.', 'success');
     } catch (err) {
-      addToast('Sync failed: FastAPI server is currently unreachable.', 'error');
+      addToast(`Refresh failed: ${err instanceof Error ? err.message : 'Network error'}`, 'error');
     } finally {
       setIsPending(false);
     }
   };
 
-  // Launch / Reset Mission Handler
   const handleSelectTask = async (selectedTaskId: string, taskSeed: number) => {
     setIsPending(true);
-    setTaskId(selectedTaskId);
-    setSeed(taskSeed);
     setHistory([]);
 
     try {
-      // POST /reset → {task: string, seed: number}
-      const res = await axios.post(`${API_BASE_URL}/reset`, {
-        task: selectedTaskId,
-        seed: taskSeed
-      }, { timeout: 3000 });
-
-      if (res.data && res.data.session_id) {
-        setSessionId(res.data.session_id);
-        
-        // Clean up or complete server-supplied observations
-        const obs: Observation = res.data.observation || getInitialSimulationState(selectedTaskId, taskSeed);
-        setObservation(obs);
-        setApiConnected(true);
-        addToast(`Successfully initialized mission session on FastAPI Server (Seed: ${taskSeed})`, 'success');
-      } else {
-        throw new Error('Invalid server reset response');
+      const resetPayload = { task: selectedTaskId, seed: taskSeed };
+      console.log('[ENV /reset] POST', `${ENV_URL}/reset`, 'payload:', resetPayload);
+      const res = await fetch(`${ENV_URL}/reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(resetPayload)
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.error('[ENV /reset] error', res.status, errText);
+        throw new Error(`Reset failed with status ${res.status}${errText ? ` — ${errText}` : ''}`);
       }
+      const data = await res.json();
+      console.log('[ENV /reset] response session_id:', data.session_id, 'done:', data.done);
+      if (!data.session_id) throw new Error('No session_id in reset response');
+
+      setSessionId(data.session_id);
+      setObservation(normalizeObservation(data.observation));
+      addToast(`Mission initialized (Seed: ${taskSeed})`, 'success');
+      setScreen('dashboard');
     } catch (err) {
-      // Graceful fallback to rich local simulator
-      setApiConnected(false);
-      setSessionId(`sim_session_${Date.now()}`);
-      
-      const localState = getInitialSimulationState(selectedTaskId, taskSeed);
-      setObservation(localState);
-      
-      addToast('FastAPI server offline. Initialized Sandboxed RL Simulator locally.', 'warning');
+      addToast(`Failed to start mission: ${err instanceof Error ? err.message : 'Unknown error'}`, 'error');
     } finally {
       setIsPending(false);
-      setScreen('dashboard');
     }
   };
 
-  // Terminal Action Step executor
   const handleSubmitCommand = async (commandString: string) => {
     if (!observation || !sessionId) return;
     setIsPending(true);
 
     try {
-      if (apiConnected) {
-        // POST /step → {session_id: string, command: string}
-        const res = await axios.post(`${API_BASE_URL}/step`, {
-          session_id: sessionId,
-          command: commandString
-        });
+      const stepPayload = { session_id: sessionId, command: commandString };
+      console.log('[ENV /step] POST', `${ENV_URL}/step`, 'payload:', stepPayload);
+      const res = await fetch(`${ENV_URL}/step`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(stepPayload)
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.error('[ENV /step] error', res.status, errText);
+        throw new Error(`Step failed with status ${res.status}${errText ? ` — ${errText}` : ''}`);
+      }
+      const data = await res.json();
+      console.log('[ENV /step] response reward:', data.reward, 'done:', data.done);
 
-        if (res.data) {
-          const nextObs: Observation = res.data.observation;
-          const reward = res.data.reward ?? 10;
-          const done = res.data.done ?? nextObs.done;
+      const nextObs: Observation = normalizeObservation(data.observation);
+      const reward: number = data.reward ?? 0;
+      const done: boolean = data.done ?? nextObs.done;
 
-          // append to performance stats log
-          const historyRecord: HistoryItem = {
-            day: nextObs.day,
-            score: nextObs.score_so_far,
-            reward,
-            command: commandString,
-            result: nextObs.last_action_result || 'Action completed successfully.'
-          };
-          setHistory((prev) => [...prev, historyRecord]);
-          setObservation(nextObs);
+      const historyRecord: HistoryItem = {
+        day: nextObs.day,
+        score: nextObs.score_so_far,
+        reward,
+        command: commandString,
+        result: nextObs.last_action_result || 'Action completed.'
+      };
+      setHistory((prev) => [...prev, historyRecord]);
+      setObservation(nextObs);
 
-          // Toast notification context
-          if (reward > 30) {
-            addToast(`Optimal policy: Action rewarded +${reward}!`, 'success');
-          } else if (reward < 0) {
-            addToast(`Operational friction: Reward penalty ${reward}`, 'warning');
-          } else {
-            addToast(`Action processed. Reward: ${reward}`, 'info');
-          }
-
-          if (done) {
-            setScreen('results');
-          }
-        }
+      if (reward > 30) {
+        addToast(`Optimal policy: Action rewarded +${reward}!`, 'success');
+      } else if (reward < 0) {
+        addToast(`Operational friction: Reward penalty ${reward}`, 'warning');
       } else {
-        // Process offline in local high fidelity simulator
-        const { observation: nextObs, reward, done } = stepSimulation(observation, commandString);
+        addToast(`Action processed. Reward: ${reward}`, 'info');
+      }
 
-        const historyRecord: HistoryItem = {
-          day: nextObs.day,
-          score: nextObs.score_so_far,
-          reward,
-          command: commandString,
-          result: nextObs.last_action_result
-        };
-
-        setHistory((prev) => [...prev, historyRecord]);
-        setObservation(nextObs);
-
-        if (reward > 30) {
-          addToast(`Optimal policy: Simulation rewarded +${reward}!`, 'success');
-        } else if (reward < -15) {
-          addToast(`Supply Chain alert: Reward constraint breached (${reward})`, 'error');
-        } else if (reward < 0) {
-          addToast(`Mitigation alert: Penalty applied ${reward}`, 'warning');
-        } else {
-          addToast(`Action processed successfully.`, 'info');
-        }
-
-        if (done) {
-          // Delayed transition for visual polish
-          setTimeout(() => {
-            setScreen('results');
-          }, 1500);
-        }
+      if (done) {
+        setScreen('results');
       }
     } catch (err) {
-      addToast('Failed to execute command: Axios network failure.', 'error');
+      addToast(`Command failed: ${err instanceof Error ? err.message : 'Network error'}`, 'error');
     } finally {
       setIsPending(false);
     }
   };
 
-  // Reset to Task Selection screen
   const handleRestart = () => {
-    setTaskId(null);
     setSessionId(null);
     setObservation(null);
     setHistory([]);
@@ -265,13 +158,11 @@ export default function App() {
 
   return (
     <div id="application-container" className="min-h-screen bg-[#fafafa] flex flex-col font-sans select-none antialiased">
-      
-      {/* Dynamic Screen Routing */}
       <main className="flex-grow">
         {screen === 'task_selection' && (
-          <TaskSelection 
-            onSelectTask={handleSelectTask} 
-            apiConnected={apiConnected}
+          <TaskSelection
+            onSelectTask={handleSelectTask}
+            apiConnected={true}
           />
         )}
 
@@ -284,7 +175,7 @@ export default function App() {
             isPending={isPending}
             history={history}
             addToast={addToast}
-            apiConnected={apiConnected}
+            apiConnected={true}
             manualRefresh={triggerManualRefresh}
           />
         )}
@@ -298,7 +189,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Float Toasts Portal overlay */}
       <NotificationToast toasts={toasts} removeToast={removeToast} />
     </div>
   );

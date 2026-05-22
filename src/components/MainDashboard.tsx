@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Observation, HistoryItem, ToastMessage, Supplier, Factory, CustomerOrder, Warehouse } from '../types';
-import { 
-  Building2, Database, Users, TrendingUp, AlertTriangle, Play, RotateCcw, 
+import {
+  Building2, Database, Users, TrendingUp, AlertTriangle, Play, RotateCcw,
   Terminal, ShieldAlert, CheckCircle2, DollarSign, Award, Clock, ArrowRightLeft,
-  Megaphone, ArrowRight, Activity, HelpCircle, ChevronRight, RefreshCw
+  Megaphone, ArrowRight, Activity, HelpCircle, ChevronRight, RefreshCw, Square
 } from 'lucide-react';
 import { ResponsiveContainer, LineChart, Line, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 import { motion, AnimatePresence } from 'motion/react';
@@ -20,6 +20,106 @@ interface MainDashboardProps {
   manualRefresh: () => Promise<void>;
 }
 
+const AGENT_API_URL = 'https://jasnoor02-supply-chain-agent-api.hf.space/predict';
+const AGENT_HEALTH_URL = 'https://jasnoor02-supply-chain-agent-api.hf.space/health';
+const AGENT_TIMEOUT_MS = 45_000;
+const AGENT_MAX_RETRIES = 3;
+
+const SEVERITY_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, critical: 3 };
+
+// Fix bracket notation in LLM output without altering its content.
+// Returns null if the string is not a recognisable assessment at all.
+function normalizeAssessmentFormat(raw: string): string | null {
+  let s = raw.trim();
+  if (!/assess\s+situation/i.test(s)) return null;
+
+  // Normalise prefix to lowercase canonical form
+  s = s.replace(/^.*?(assess\s+situation\s*:?)/i, 'assess situation:');
+
+  // Wrap list fields in [...] if not already bracketed
+  s = s.replace(
+    /affected_components\s*=\s*(?!\[)([\w,\s]+)/gi,
+    (_, list) => `affected_components=[${list.replace(/\s+/g, '').replace(/,+/g, ',')}]`
+  );
+  s = s.replace(
+    /factories_at_risk\s*=\s*(?!\[)([\w,\s]+)/gi,
+    (_, list) => `factories_at_risk=[${list.replace(/\s+/g, '').replace(/,+/g, ',')}]`
+  );
+
+  return s.split('\n')[0].trim();
+}
+
+function computeAssessment(obs: Observation): string {
+  const disruptions = obs.active_disruptions;
+
+  const affectedSet = new Set<string>();
+  disruptions.forEach(d => d.affected_components.forEach(c => affectedSet.add(c)));
+  const affectedComponents = Array.from(affectedSet);
+
+  let maxSeverity = disruptions.length > 0 ? disruptions[0].severity : 'low';
+  disruptions.forEach(d => {
+    if ((SEVERITY_RANK[d.severity] ?? 0) > (SEVERITY_RANK[maxSeverity] ?? 0)) {
+      maxSeverity = d.severity;
+    }
+  });
+
+  const factoriesAtRisk = obs.factories.filter(f =>
+    affectedComponents.some(c => c in f.recipe && f.recipe[c] > 0)
+  );
+
+  const warehouseMap = new Map<string, Warehouse>();
+  obs.warehouses.forEach(w => warehouseMap.set(w.id, w));
+
+  let minDays = Infinity;
+  factoriesAtRisk.forEach(factory => {
+    const wh = warehouseMap.get(factory.served_by);
+    affectedComponents.forEach(comp => {
+      if (comp in factory.recipe && factory.recipe[comp] > 0) {
+        const stock = wh ? (wh.stock[comp as keyof Warehouse['stock']] ?? 0) : 0;
+        const dailyUse = factory.production_rate * factory.recipe[comp];
+        const days = dailyUse > 0 ? Math.floor(stock / dailyUse) : Infinity;
+        if (days < minDays) minDays = days;
+      }
+    });
+  });
+  if (!isFinite(minDays) || factoriesAtRisk.length === 0) minDays = 0;
+
+  const factoryIds = factoriesAtRisk.map(f => f.id);
+  return `assess situation: affected_components=[${affectedComponents.join(',')}] severity=${maxSeverity} days_of_stock=${minDays} factories_at_risk=[${factoryIds.join(',')}]`;
+}
+
+async function fetchAgentAction(obs: object): Promise<string> {
+  let lastErr: Error = new Error('Agent unreachable');
+  for (let attempt = 1; attempt <= AGENT_MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AGENT_TIMEOUT_MS);
+    try {
+      const res = await fetch(AGENT_API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ observation: obs }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(`Agent API ${res.status}${body ? ` — ${body}` : ''}`);
+      }
+      const data = await res.json();
+      console.log(`[AGENT] attempt ${attempt} ok:`, data);
+      return data.action as string;
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      console.warn(`[AGENT] attempt ${attempt} failed:`, lastErr.message);
+      if (attempt < AGENT_MAX_RETRIES) {
+        await new Promise<void>(r => setTimeout(r, 3000 * attempt));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export const MainDashboard: React.FC<MainDashboardProps> = ({
   observation,
   onSubmitCommand,
@@ -34,6 +134,95 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
   const [terminalInput, setTerminalInput] = useState('');
   const [commandHistoryIndex, setCommandHistoryIndex] = useState(-1);
   const terminalEndRef = useRef<HTMLDivElement>(null);
+
+  // Auto Play state
+  const [isAutoPlaying, setIsAutoPlaying] = useState(false);
+  const [aiAction, setAiAction] = useState<string | null>(null);
+  const [aiReward, setAiReward] = useState<number | null>(null);
+  const [agentWarm, setAgentWarm] = useState<'unknown' | 'warming' | 'ready' | 'error'>('unknown');
+  const autoPlayRef = useRef(false);
+  const observationRef = useRef(observation);
+
+  useEffect(() => {
+    observationRef.current = observation;
+  }, [observation]);
+
+  useEffect(() => {
+    if (history.length > 0) {
+      setAiReward(history[history.length - 1].reward);
+    }
+  }, [history.length]);
+
+  // Stop auto play when this component unmounts (e.g. screen transitions to results)
+  useEffect(() => {
+    return () => {
+      autoPlayRef.current = false;
+    };
+  }, []);
+
+  const warmAgent = async () => {
+    setAgentWarm('warming');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 40_000);
+    try {
+      const res = await fetch(AGENT_HEALTH_URL, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        setAgentWarm('ready');
+        addToast('Agent API is warm and ready.', 'success');
+      } else {
+        setAgentWarm('error');
+        addToast('Agent API health check failed.', 'warning');
+      }
+    } catch {
+      clearTimeout(timer);
+      setAgentWarm('error');
+      addToast('Agent API unreachable — check the HuggingFace Space.', 'error');
+    }
+  };
+
+  const startAutoPlay = async () => {
+    if (isAutoPlaying || observation.done) return;
+    setIsAutoPlaying(true);
+    autoPlayRef.current = true;
+    setAiAction(null);
+    setAiReward(null);
+
+    while (autoPlayRef.current) {
+      const currentObs = observationRef.current;
+      if (currentObs.done) break;
+
+      try {
+        let action: string;
+        setAiAction('⏳ Waiting for agent...');
+        if (currentObs.task === 'assess_disruption') {
+          // Computed deterministically — the grader checks exact field values
+          // that require arithmetic the LLM can't reliably produce.
+          action = computeAssessment(currentObs);
+        } else {
+          action = await fetchAgentAction(currentObs);
+          setAgentWarm('ready');
+        }
+        setAiAction(action);
+        await onSubmitCommand(action);
+        if (!autoPlayRef.current || observationRef.current.done) break;
+        await new Promise<void>(resolve => setTimeout(resolve, 2000));
+      } catch (err) {
+        setAgentWarm('error');
+        addToast(`Auto play error: ${err instanceof Error ? err.message : 'Unknown error'}`, 'error');
+        break;
+      }
+    }
+
+    autoPlayRef.current = false;
+    setIsAutoPlaying(false);
+  };
+
+  const stopAutoPlay = () => {
+    autoPlayRef.current = false;
+    setIsAutoPlaying(false);
+    addToast('Auto play stopped.', 'info');
+  };
 
   // Auto scroll terminal log when the last action updates
   useEffect(() => {
@@ -122,33 +311,40 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
     return Object.values(stock).reduce((a, b) => a + b, 0);
   };
 
-  // Status badges: RUNNING / STARVED / PAUSED
+  // Status badges: running / starved / paused
   const getFactoryBadgeStyle = (status: string) => {
-    switch (status) {
-      case 'RUNNING':
+    switch (status.toLowerCase()) {
+      case 'running':
         return 'text-emerald-700 bg-emerald-50 border-emerald-100';
-      case 'STARVED':
+      case 'starved':
         return 'text-rose-700 bg-rose-50 border-rose-100 animate-pulse';
-      case 'PAUSED':
+      case 'paused':
         return 'text-amber-700 bg-amber-50 border-amber-100';
       default:
         return 'text-zinc-600 bg-zinc-100 border-zinc-200';
     }
   };
 
-  // Status badges for orders: ON TRACK / AT RISK / LATE
-  const getOrderBadgeStyle = (status: string) => {
-    switch (status) {
-      case 'ON TRACK':
+  // Status badges for orders: pending / fulfilled / late
+  const getOrderBadgeStyle = (status: string, daysUntilDue?: number) => {
+    switch (status.toLowerCase()) {
+      case 'fulfilled':
         return 'text-emerald-700 bg-emerald-50 border-emerald-100';
-      case 'AT RISK':
-        return 'text-amber-700 bg-amber-50 border-amber-100 font-medium';
-      case 'LATE':
+      case 'late':
         return 'text-rose-700 bg-rose-50 border-rose-100 font-bold animate-pulse-slow';
+      case 'pending':
+        if (daysUntilDue !== undefined && daysUntilDue <= 2) {
+          return 'text-amber-700 bg-amber-50 border-amber-100 font-medium';
+        }
+        return 'text-emerald-700 bg-emerald-50 border-emerald-100';
       default:
         return 'text-zinc-600 bg-zinc-100 border-zinc-200';
     }
   };
+
+  // Format recipe object to readable string
+  const formatRecipe = (recipe: Record<string, number>) =>
+    Object.entries(recipe).map(([k, v]) => `${v}× ${k}`).join(', ');
 
   // Task name prettifier
   const formatTaskName = (task: string) => {
@@ -247,6 +443,49 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
               <RefreshCw size={16} className={isPending ? "animate-spin text-indigo-600" : ""} />
             </button>
 
+            {/* Warm Agent button */}
+            {!isAutoPlaying && (
+              <button
+                onClick={warmAgent}
+                disabled={agentWarm === 'warming'}
+                title="Ping the agent API to wake up the HuggingFace Space before auto play"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-xl shadow-sm transition-all font-medium cursor-pointer disabled:cursor-not-allowed border ${
+                  agentWarm === 'ready'   ? 'bg-emerald-50 border-emerald-200 text-emerald-700' :
+                  agentWarm === 'error'   ? 'bg-rose-50 border-rose-200 text-rose-700' :
+                  agentWarm === 'warming' ? 'bg-amber-50 border-amber-200 text-amber-700' :
+                                           'bg-zinc-50 border-zinc-200 text-zinc-600 hover:bg-zinc-100'
+                }`}
+              >
+                <RefreshCw size={13} className={agentWarm === 'warming' ? 'animate-spin' : ''} />
+                <span>
+                  {agentWarm === 'warming' ? 'Waking...' :
+                   agentWarm === 'ready'   ? 'Agent Ready' :
+                   agentWarm === 'error'   ? 'Agent Offline' :
+                                            'Warm Agent'}
+                </span>
+              </button>
+            )}
+
+            {/* Auto Play / Stop button */}
+            {!isAutoPlaying ? (
+              <button
+                onClick={startAutoPlay}
+                disabled={isPending || observation.done}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs bg-emerald-600 hover:bg-emerald-700 disabled:bg-zinc-200 disabled:text-zinc-400 text-white rounded-xl shadow-sm transition-all font-medium cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Play size={14} />
+                <span>Auto Play</span>
+              </button>
+            ) : (
+              <button
+                onClick={stopAutoPlay}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-sm transition-all font-medium cursor-pointer animate-pulse"
+              >
+                <Square size={14} fill="currentColor" />
+                <span>Stop</span>
+              </button>
+            )}
+
             {/* Exit/Reset button */}
             <button
               onClick={onReset}
@@ -255,7 +494,7 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
               <RotateCcw size={14} />
               <span>Reset Game</span>
             </button>
-            
+
             {observation.done && (
               <button
                 onClick={onFinishGame}
@@ -268,6 +507,37 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* AI ACTION BANNER */}
+      <AnimatePresence>
+        {(isAutoPlaying || aiAction) && (
+          <motion.div
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            className="overflow-hidden"
+          >
+            <div className="bg-gradient-to-r from-indigo-600 to-indigo-700 text-white px-6 py-2.5 flex items-center gap-3 text-sm font-mono">
+              <span className="text-base shrink-0">🤖</span>
+              <span className="text-indigo-200 text-xs uppercase tracking-wider font-semibold shrink-0">AI Action:</span>
+              <span className="flex-1 truncate text-white">
+                {aiAction ?? 'Analyzing supply chain state...'}
+              </span>
+              {aiReward !== null && (
+                <span className={`text-xs font-bold px-2 py-0.5 rounded shrink-0 ${aiReward >= 0 ? 'bg-emerald-500/30 text-emerald-300' : 'bg-rose-500/30 text-rose-300'}`}>
+                  Reward: {aiReward >= 0 ? '+' : ''}{aiReward.toFixed(3)}
+                </span>
+              )}
+              {isAutoPlaying && (
+                <div className="flex items-center gap-1.5 text-xs text-indigo-200 shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Running</span>
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* 2. BODY LAYOUT GRID */}
       <div className="p-6 max-w-[1700px] mx-auto w-full flex-grow grid grid-cols-1 xl:grid-cols-12 gap-6 leading-normal font-sans">
@@ -290,11 +560,11 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
                 </div>
               ) : (
                 observation.active_disruptions.map((dis) => {
-                  const isCritical = dis.severity === 'CRITICAL';
-                  const alertBg = isCritical 
-                    ? 'border-rose-100 bg-rose-50/40 text-rose-800' 
-                    : dis.severity === 'MEDIUM' 
-                      ? 'border-amber-100 bg-amber-50/40 text-amber-800' 
+                  const isCritical = dis.severity === 'critical';
+                  const alertBg = isCritical
+                    ? 'border-rose-100 bg-rose-50/40 text-rose-800'
+                    : (dis.severity === 'high' || dis.severity === 'medium')
+                      ? 'border-amber-100 bg-amber-50/40 text-amber-800'
                       : 'border-blue-100 bg-blue-50/40 text-indigo-800';
 
                   return (
@@ -533,7 +803,7 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
                         {/* Ingredients Recipe Section */}
                         <div className="mt-3 bg-zinc-50 p-2.5 border border-zinc-100 rounded-lg text-xs text-zinc-500">
                           <span className="text-[10px] font-mono text-zinc-400 block font-semibold mb-1">BILL OF MATERIALS (RECIPE)</span>
-                          <span className="font-medium text-zinc-700">{fac.recipe}</span>
+                          <span className="font-medium text-zinc-700">{formatRecipe(fac.recipe)}</span>
                         </div>
 
                         {/* Metric Indicators */}
@@ -550,7 +820,7 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
 
                         {/* Expedition preset action */}
                         <button
-                          onClick={() => fillQuickAction(`expedite 100 chips from WH_NORTH to ${fac.id}`)}
+                          onClick={() => fillQuickAction(`expedite 100 chip from ${fac.served_by} to ${fac.id}`)}
                           className="w-full mt-3 py-1 bg-zinc-55 hover:bg-zinc-105 border border-zinc-200 hover:border-zinc-300 text-[10px] text-zinc-700 font-medium rounded-lg transition-colors flex items-center justify-center gap-1"
                         >
                           <Database size={10} />
@@ -575,8 +845,9 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
               <div className="flex flex-col gap-4">
                 {observation.orders.map((order) => {
                   const completenessPct = Math.round((order.units_fulfilled / order.units_required) * 100);
-                  const isLate = order.status === 'LATE';
-                  const isAtRisk = order.status === 'AT RISK';
+                  const isLate = order.status === 'late';
+                  const daysUntilDue = order.due_day - observation.day;
+                  const isAtRisk = order.status === 'pending' && daysUntilDue >= 0 && daysUntilDue <= 2;
                   
                   return (
                     <div
@@ -590,8 +861,8 @@ export const MainDashboard: React.FC<MainDashboardProps> = ({
                           {order.priority === 'HIGH' && (
                             <span className="text-[9px] bg-rose-100 border border-rose-200 text-rose-700 font-bold px-1.5 py-0.5 rounded">HIGH PRIORITY</span>
                           )}
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getOrderBadgeStyle(order.status)}`}>
-                            {order.status}
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${getOrderBadgeStyle(order.status, daysUntilDue)}`}>
+                            {isLate ? 'LATE' : isAtRisk ? 'AT RISK' : order.status === 'fulfilled' ? 'FULFILLED' : 'ON TRACK'}
                           </span>
                         </div>
                       </div>

@@ -16,16 +16,16 @@ const getMockWarehouses = (): Warehouse[] => [
 ];
 
 const getMockFactories = (): Factory[] => [
-  { id: 'FAC_ALPHA', name: 'Alpha Assembly', location: 'Austin, USA', served_by: ['WH_NORTH'], production_rate: 15, recipe: '1 chip, 1 sensor, 1 casing', status: 'RUNNING', units_produced_today: 15, total_units_produced: 300, pause_days_remaining: 0 },
-  { id: 'FAC_BRAVO', name: 'Beta Systems', location: 'Munich, Germany', served_by: ['WH_EURO'], production_rate: 10, recipe: '1 motor, 1 battery, 1 casing', status: 'RUNNING', units_produced_today: 10, total_units_produced: 180, pause_days_remaining: 0 },
-  { id: 'FAC_GIGA', name: 'Giga Integration', location: 'Shanghai, China', served_by: ['WH_PACIFIC'], production_rate: 20, recipe: '1 chip, 1 sensor, 1 motor, 1 battery', status: 'RUNNING', units_produced_today: 20, total_units_produced: 450, pause_days_remaining: 0 },
+  { id: 'FAC_ALPHA', name: 'Alpha Assembly', location: 'Austin, USA', served_by: 'WH_NORTH', production_rate: 15, recipe: { chip: 1, sensor: 1, casing: 1 }, status: 'running', units_produced_today: 15, total_units_produced: 300, pause_days_remaining: 0 },
+  { id: 'FAC_BRAVO', name: 'Beta Systems', location: 'Munich, Germany', served_by: 'WH_EURO', production_rate: 10, recipe: { motor: 1, battery: 1, casing: 1 }, status: 'running', units_produced_today: 10, total_units_produced: 180, pause_days_remaining: 0 },
+  { id: 'FAC_GIGA', name: 'Giga Integration', location: 'Shanghai, China', served_by: 'WH_PACIFIC', production_rate: 20, recipe: { chip: 1, sensor: 1, motor: 1, battery: 1 }, status: 'running', units_produced_today: 20, total_units_produced: 450, pause_days_remaining: 0 },
 ];
 
 const getMockOrders = (): CustomerOrder[] => [
-  { id: 'O1', customer: 'Tesla Motors', units_required: 150, units_fulfilled: 80, due_day: 12, late_penalty_per_day: 250, priority: 'HIGH', status: 'ON TRACK', days_late: 0 },
-  { id: 'O2', customer: 'Apple Robotics', units_required: 200, units_fulfilled: 190, due_day: 8, late_penalty_per_day: 500, priority: 'HIGH', status: 'ON TRACK', days_late: 0 },
-  { id: 'O3', customer: 'Siemens Automation', units_required: 120, units_fulfilled: 45, due_day: 18, late_penalty_per_day: 150, priority: 'MEDIUM', status: 'ON TRACK', days_late: 0 },
-  { id: 'O4', customer: 'Bosch Tech', units_required: 80, units_fulfilled: 80, due_day: 5, late_penalty_per_day: 80, priority: 'LOW', status: 'ON TRACK', days_late: 0 },
+  { id: 'O1', customer: 'Tesla Motors', units_required: 150, units_fulfilled: 80, due_day: 12, late_penalty_per_day: 250, priority: 'HIGH', status: 'pending', days_late: 0 },
+  { id: 'O2', customer: 'Apple Robotics', units_required: 200, units_fulfilled: 190, due_day: 8, late_penalty_per_day: 500, priority: 'HIGH', status: 'pending', days_late: 0 },
+  { id: 'O3', customer: 'Siemens Automation', units_required: 120, units_fulfilled: 45, due_day: 18, late_penalty_per_day: 150, priority: 'MEDIUM', status: 'pending', days_late: 0 },
+  { id: 'O4', customer: 'Bosch Tech', units_required: 80, units_fulfilled: 80, due_day: 5, late_penalty_per_day: 80, priority: 'LOW', status: 'fulfilled', days_late: 0 },
 ];
 
 export const getInitialSimulationState = (task: string, seed: number = 42): Observation => {
@@ -45,7 +45,7 @@ export const getInitialSimulationState = (task: string, seed: number = 42): Obse
     active_disruptions = [{
       id: 'D1',
       name: 'Hsinchu Spark',
-      severity: 'LOW',
+      severity: 'low',
       affected_suppliers: ['S1'],
       affected_components: ['chip'],
       days_remaining: 6
@@ -60,7 +60,7 @@ export const getInitialSimulationState = (task: string, seed: number = 42): Obse
     active_disruptions = [{
       id: 'D2',
       name: 'Rhineland Floods',
-      severity: 'MEDIUM',
+      severity: 'medium',
       affected_suppliers: ['S2'],
       affected_components: ['sensor'],
       days_remaining: 9
@@ -77,7 +77,7 @@ export const getInitialSimulationState = (task: string, seed: number = 42): Obse
       {
         id: 'D3',
         name: 'Giga-Fire Outage',
-        severity: 'CRITICAL',
+        severity: 'critical',
         affected_suppliers: ['S1'],
         affected_components: ['chip'],
         days_remaining: 12
@@ -85,7 +85,7 @@ export const getInitialSimulationState = (task: string, seed: number = 42): Obse
       {
         id: 'D4',
         name: 'Pacific Freight Lockout',
-        severity: 'MEDIUM',
+        severity: 'medium',
         affected_suppliers: ['S4'],
         affected_components: ['motor'],
         days_remaining: 8
@@ -176,7 +176,7 @@ export const stepSimulation = (
         // Simulating immediate transit replenishment to warehouse or factory logic:
         // We will add it directly to warehouse supplying factory, or factory's current feed
         // For visual, let's inject it into the warehouse that serves this factory.
-        const targetWhId = targetFac.served_by[0];
+        const targetWhId = targetFac.served_by;
         const targetWh = nextState.warehouses.find(w => w.id === targetWhId);
         if (targetWh) {
           targetWh.stock[component] += actualExpedited;
@@ -258,7 +258,7 @@ export const stepSimulation = (
     const order = nextState.orders.find(o => o.id === orderId);
     if (order) {
       // Small penalty reduction if we proactively notify
-      if (order.status === 'LATE' || order.status === 'AT RISK') {
+      if (order.status === 'late' || order.status === 'pending') {
         order.late_penalty_per_day = Math.max(20, Math.floor(order.late_penalty_per_day * 0.75));
         statusResult = `Notified client ${order.customer} of transit delay. Late penalty rate reduced by 25% due to transparency.`;
         reward += 30;
@@ -339,34 +339,19 @@ export const stepSimulation = (
   // B. Factories produce items by draining their local warehouse stock
   nextState.factories.forEach(fac => {
     if (fac.pause_days_remaining > 0) {
-      fac.status = 'PAUSED';
+      fac.status = 'paused';
       fac.pause_days_remaining -= 1;
       fac.units_produced_today = 0;
       return;
     }
 
-    // Determine warehouse supply
-    const servingWhName = fac.served_by[0];
-    const warehouse = nextState.warehouses.find(w => w.id === servingWhName);
+    const warehouse = nextState.warehouses.find(w => w.id === fac.served_by);
 
     if (warehouse) {
-      // Check recipe
-      // "1 chip, 1 sensor, 1 casing" -> {chip: 1, sensor: 1, casing: 1}
-      // "1 motor, 1 battery, 1 casing" -> {motor: 1, battery: 1, casing: 1}
-      // "1 chip, 1 sensor, 1 motor, 1 battery" -> {chip: 1, sensor: 1, motor: 1, battery: 1}
-      let requirements: { [key in keyof Warehouse['stock']]?: number } = {};
-      if (fac.recipe.includes('chip') && fac.recipe.includes('sensor') && fac.recipe.includes('casing')) {
-        requirements = { chip: 1, sensor: 1, casing: 1 };
-      } else if (fac.recipe.includes('motor') && fac.recipe.includes('battery') && fac.recipe.includes('casing')) {
-        requirements = { motor: 1, battery: 1, casing: 1 };
-      } else {
-        requirements = { chip: 1, sensor: 1, motor: 1, battery: 1 };
-      }
-
-      // Check if we have enough stock for production rate
+      const requirements = fac.recipe;
       let canProduce = true;
       const rate = fac.production_rate;
-      
+
       for (const [comp, qty] of Object.entries(requirements)) {
         const itemKey = comp as keyof Warehouse['stock'];
         const needed = qty * rate;
@@ -376,21 +361,17 @@ export const stepSimulation = (
       }
 
       if (canProduce) {
-        // deduct from warehouse
         for (const [comp, qty] of Object.entries(requirements)) {
           const itemKey = comp as keyof Warehouse['stock'];
           warehouse.stock[itemKey] -= qty * rate;
         }
-        fac.status = 'RUNNING';
+        fac.status = 'running';
         fac.units_produced_today = rate;
         fac.total_units_produced += rate;
-        
-        // Satisfy client orders with production units
-        // Randomly split units to outstanding client orders
+
         let remainingProduced = rate;
-        const outstandingOrders = nextState.orders.filter(o => o.status !== 'ON TRACK' || o.units_fulfilled < o.units_required);
-        const activeOrders = outstandingOrders.length > 0 ? outstandingOrders : nextState.orders;
-        
+        const activeOrders = nextState.orders.filter(o => o.status !== 'fulfilled');
+
         activeOrders.forEach(order => {
           if (remainingProduced <= 0) return;
           const needed = order.units_required - order.units_fulfilled;
@@ -400,11 +381,10 @@ export const stepSimulation = (
             remainingProduced -= deliver;
           }
         });
-
       } else {
-        fac.status = 'STARVED';
+        fac.status = 'starved';
         fac.units_produced_today = 0;
-        reward -= 10; // starvation penalty
+        reward -= 10;
       }
     }
   });
@@ -412,22 +392,15 @@ export const stepSimulation = (
   // C. Update Customer Orders and Penalities
   let dayPenalties = 0;
   nextState.orders.forEach(order => {
-    // Check status
     if (order.units_fulfilled >= order.units_required) {
       order.units_fulfilled = order.units_required;
-      // Complete!
+      order.status = 'fulfilled';
+    } else if (nextState.day > order.due_day) {
+      order.days_late += 1;
+      order.status = 'late';
+      dayPenalties += order.late_penalty_per_day;
     } else {
-      // Pending
-      if (nextState.day > order.due_day) {
-        order.days_late += 1;
-        order.status = 'LATE';
-        const penalty = order.late_penalty_per_day;
-        dayPenalties += penalty;
-      } else if (nextState.day + 2 >= order.due_day) {
-        order.status = 'AT RISK';
-      } else {
-        order.status = 'ON TRACK';
-      }
+      order.status = 'pending';
     }
   });
 
